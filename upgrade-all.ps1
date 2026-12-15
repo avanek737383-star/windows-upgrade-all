@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Windows Upgrade All v1.1.0 - the Windows counterpart of Mac Upgrade All.
+  Windows Upgrade All v1.1.1 - the Windows counterpart of Mac Upgrade All.
   One command that updates everything it can find, and honestly lists
   what it cannot force.
 
@@ -66,7 +66,7 @@ param(
     [switch]$Help
 )
 
-$Version = '1.1.0'
+$Version = '1.1.1'
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $env:WSL_UTF8 = '1'
@@ -149,7 +149,10 @@ if ($NoWinget) {
 } else {
     Write-Step 'winget (upgrade --all --include-unknown)'
     if (-not $Check) {
-        & winget source update --accept-source-agreements
+        # No --accept-source-agreements here: winget source update
+        # rejects it (that flag belongs to upgrade/install). Seen
+        # live Dec 15, 2026 on winget 1.30.320.
+        & winget source update
     }
     $upgradeList = & winget upgrade --include-unknown --accept-source-agreements
     $upgradeList | ForEach-Object { Write-Host $_ }
@@ -196,13 +199,15 @@ if ($NoWsl) {
             (& wsl --version | Select-Object -First 1) | ForEach-Object { Write-Host "  $_" }
             foreach ($d in $distros) {
                 $wasStopped = $verbose -match ("(?m)^\*?\s*{0}\s+Stopped" -f [regex]::Escape($d))
-                $count = & wsl -d $d -u root -- sh -c 'if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | wc -l; else echo n/a; fi'
+                $count = & wsl -d $d -u root --exec sh -c 'if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | wc -l; else echo n/a; fi'
                 Write-Host "  $d : $count package(s) upgradable (per last package-list update inside the distro)"
                 # Homebrew inside the distro: detect as the default user
                 # (brew refuses root). Standard Linuxbrew prefix + ~/.linuxbrew
                 # are checked directly because a non-login sh may not have
-                # brew on PATH yet.
-                $brewCheck = @(& wsl -d $d -- sh -c 'brew_bin=$(command -v brew 2>/dev/null || true); [ -z "$brew_bin" ] && [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -z "$brew_bin" ] && [ -x "$HOME/.linuxbrew/bin/brew" ] && brew_bin="$HOME/.linuxbrew/bin/brew"; if [ -z "$brew_bin" ]; then echo not-installed; else echo "found:$brew_bin"; "$brew_bin" outdated 2>/dev/null; fi')
+                # brew on PATH yet. NOTE: no double quotes in these sh snippets -
+                # PowerShell 5.1 mangles embedded quotes in native (wsl.exe) args,
+                # and wsl without --exec expands $vars Windows-side before sh sees them.
+                $brewCheck = @(& wsl -d $d --exec sh -c 'brew_bin=$(command -v brew 2>/dev/null); [ -x ${brew_bin:-/nonexistent} ] || brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -x $brew_bin ] || brew_bin=$HOME/.linuxbrew/bin/brew; if [ -x $brew_bin ]; then echo found:$brew_bin; $brew_bin outdated 2>/dev/null; else echo not-installed; fi')
                 if ($brewCheck.Count -eq 0 -or $brewCheck[0] -eq 'not-installed') {
                     Write-Host "  $d : Homebrew not installed in this distro (nothing to update; install it and future runs pick it up automatically)"
                 } else {
@@ -220,11 +225,11 @@ if ($NoWsl) {
             foreach ($d in $distros) {
                 $wasStopped = $verbose -match ("(?m)^\*?\s*{0}\s+Stopped" -f [regex]::Escape($d))
                 Write-Host "  --- $d ---"
-                $mgr = (& wsl -d $d -u root -- sh -c 'command -v apt-get || command -v dnf || command -v pacman || command -v apk') |
+                $mgr = (& wsl -d $d -u root --exec sh -c 'command -v apt-get || command -v dnf || command -v pacman || command -v apk') |
                     Select-Object -First 1
                 $cmd = $null
                 if ($mgr -match 'apt-get') {
-                    $cmd = 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::="--force-confold" dist-upgrade && apt-get -y autoremove'
+                    $cmd = 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade && apt-get -y autoremove'
                 } elseif ($mgr -match 'dnf') {
                     $cmd = 'dnf -y upgrade'
                 } elseif ($mgr -match 'pacman') {
@@ -235,21 +240,21 @@ if ($NoWsl) {
                 if (-not $cmd) {
                     $distroResults += "$d no known package manager"
                 } else {
-                    & wsl -d $d -u root -- sh -c $cmd
+                    & wsl -d $d -u root --exec sh -c $cmd
                     if ($LASTEXITCODE -eq 0) { $distroResults += "$d upgraded" }
                     else { $distroResults += "$d FAILED (exit $LASTEXITCODE)" }
                 }
                 # Homebrew inside the distro, as the default user (brew
                 # refuses root). Detected fresh every run, so installing
                 # brew later expands coverage automatically.
-                $brewBin = (& wsl -d $d -- sh -c 'brew_bin=$(command -v brew 2>/dev/null || true); [ -z "$brew_bin" ] && [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -z "$brew_bin" ] && [ -x "$HOME/.linuxbrew/bin/brew" ] && brew_bin="$HOME/.linuxbrew/bin/brew"; printf %s "$brew_bin"') |
+                $brewBin = (& wsl -d $d --exec sh -c 'brew_bin=$(command -v brew 2>/dev/null); [ -x ${brew_bin:-/nonexistent} ] || brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -x $brew_bin ] || brew_bin=$HOME/.linuxbrew/bin/brew; [ -x $brew_bin ] && printf %s $brew_bin; true') |
                     Select-Object -First 1
                 if (-not $brewBin) {
                     Write-Host "  $d : Homebrew not installed in this distro, skipping brew"
                     $distroResults += "$d brew not installed"
                 } else {
                     Write-Host "  $d : Homebrew found at $brewBin - brew update + upgrade + cleanup"
-                    & wsl -d $d -- sh -c 'brew_bin=$(command -v brew 2>/dev/null || true); [ -z "$brew_bin" ] && [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -z "$brew_bin" ] && [ -x "$HOME/.linuxbrew/bin/brew" ] && brew_bin="$HOME/.linuxbrew/bin/brew"; HOMEBREW_NO_ANALYTICS=1 "$brew_bin" update && HOMEBREW_NO_ANALYTICS=1 "$brew_bin" upgrade && "$brew_bin" cleanup'
+                    & wsl -d $d --exec sh -c 'brew_bin=$(command -v brew 2>/dev/null); [ -x ${brew_bin:-/nonexistent} ] || brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -x $brew_bin ] || brew_bin=$HOME/.linuxbrew/bin/brew; HOMEBREW_NO_ANALYTICS=1 $brew_bin update && HOMEBREW_NO_ANALYTICS=1 $brew_bin upgrade && $brew_bin cleanup'
                     if ($LASTEXITCODE -eq 0) { $distroResults += "$d brew upgraded" }
                     else { $distroResults += "$d brew FAILED (exit $LASTEXITCODE)" }
                 }

@@ -73,5 +73,5 @@ A failing step never aborts the rest. Per-step `[ OK ]` / `[FAIL]` /
   live one is in `~/Applications/MyApps Folders/MyApps/` with a
   Windows-logo icon — edit it in place, never replace it, or the icon
   strips)
-- `VERSION` — version tracker (1.1.0; 1.1.0 added WSL Homebrew
-  detection/update)
+- `VERSION` — version tracker (1.1.1; 1.1.0 added WSL Homebrew
+  detection/update, 1.1.1 fixed its detection quoting)
