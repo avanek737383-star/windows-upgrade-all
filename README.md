@@ -38,14 +38,22 @@ software just rolls with it:
    every run (PATH, `/home/linuxbrew/.linuxbrew`, or `~/.linuxbrew`)
    and updated as the distro's default user — brew refuses root —
    with `brew update` + `brew upgrade` + `brew cleanup`; `-Check`
-   reports outdated formulae. As of Dec 15, 2026 brew is **not**
-   actually installed in the Debian distro (verified: no binary, no
-   linuxbrew directory), so runs report that honestly until it is
-   installed, after which coverage expands automatically.
+   reports outdated formulae. Homebrew 7.0.21 was installed in the
+   Debian distro on Dec 15, 2026, and the updater found and updated
+   it the same day.
 4. **Extra managers, only if installed** — Chocolatey, Scoop, npm
    global, uv tools, .NET global tools, cargo (needs cargo-update).
    pip outdated packages are reported; only pip itself is upgraded,
    because bulk-upgrading a Python env can break dependent apps.
+   uv tool environments get a junction-home repair first: uv points
+   a tool's `pyvenv.cfg` home through its managed-Python minor-version
+   junction, which Windows refuses to traverse from an elevated
+   process ("untrusted mount point", os error 448) — and OpenSSH
+   sessions for an admin account are elevated, so the tool looked
+   vanished (`environment not found`, seen live Dec 15, 2026 with
+   open-interpreter). A real run repoints home at the junction's
+   real target directory (backup kept beside the cfg); `-Check`
+   reports it without changing anything.
 5. **Windows Update** — pending updates always listed; installing
    needs `-WindowsUpdate` or a yes at the prompt. `-Yes` alone never
    installs them, and the script never reboots — a pending reboot is
@@ -73,6 +81,9 @@ A failing step never aborts the rest. Per-step `[ OK ]` / `[FAIL]` /
   live one is in `~/Applications/MyApps Folders/MyApps/` with a
   Windows-logo icon — edit it in place, never replace it, or the icon
   strips)
-- `VERSION` — version tracker (1.1.2; 1.1.0 added WSL Homebrew
+- `VERSION` — version tracker (1.1.3; 1.1.0 added WSL Homebrew
   detection/update, 1.1.1 fixed its detection quoting, 1.1.2 fixed
-  launcher blank-spacing from stacked clear-screens)
+  launcher blank-spacing from stacked clear-screens, 1.1.3 translates
+  conhost absolute cursor moves to newlines in the launcher — they
+  interleaved the header into the output — and repairs uv tool
+  junction homes)

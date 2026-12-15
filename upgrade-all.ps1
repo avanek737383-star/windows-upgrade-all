@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Windows Upgrade All v1.1.1 - the Windows counterpart of Mac Upgrade All.
+  Windows Upgrade All v1.1.3 - the Windows counterpart of Mac Upgrade All.
   One command that updates everything it can find, and honestly lists
   what it cannot force.
 
@@ -66,7 +66,7 @@ param(
     [switch]$Help
 )
 
-$Version = '1.1.1'
+$Version = '1.1.3'
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $env:WSL_UTF8 = '1'
@@ -90,6 +90,70 @@ function Write-Step {
 function Test-Cmd {
     param([string]$Name)
     return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+function Resolve-JunctionPath {
+    # Rewrite any junction components in a path to their real targets.
+    # Needed for uv: its managed-Python "minor version" directory is a
+    # junction (cpython-3.11-... -> cpython-3.11.15-...), and Windows
+    # refuses to traverse a junction created at a lower integrity level
+    # from an elevated process ("untrusted mount point", os error 448).
+    # OpenSSH sessions for an admin account run elevated, so a uv tool
+    # whose pyvenv.cfg home points through that junction looks like its
+    # environment vanished ("environment not found") even though every
+    # file is present. Pointing home at the real directory fixes it
+    # for both elevated and normal sessions.
+    param([string]$Path)
+    $parts = $Path -split '\\'
+    $current = $parts[0]
+    foreach ($part in ($parts | Select-Object -Skip 1)) {
+        if (-not $part) { continue }
+        $candidate = "$current\$part"
+        $item = Get-Item -LiteralPath $candidate -Force -ErrorAction SilentlyContinue
+        if ($item -and $item.LinkType -eq 'Junction' -and $item.Target) {
+            $current = [string]($item.Target | Select-Object -First 1)
+        } else {
+            $current = $candidate
+        }
+    }
+    return $current
+}
+function Repair-UvToolHomes {
+    # Scan every uv tool environment; if its pyvenv.cfg home python is
+    # unreachable but the junction-resolved home works, rewrite home to
+    # the resolved path (real runs only - check mode just reports).
+    # Returns @{ Repaired = @(); Repairable = @(); Broken = @() }.
+    param([switch]$ReportOnly)
+    $result = @{ Repaired = @(); Repairable = @(); Broken = @() }
+    $toolsDir = (& uv tool dir 2>$null | Select-Object -First 1)
+    if (-not $toolsDir -or -not (Test-Path -LiteralPath $toolsDir)) { return $result }
+    foreach ($tool in (Get-ChildItem -LiteralPath $toolsDir -Directory -ErrorAction SilentlyContinue)) {
+        $cfg = Join-Path $tool.FullName 'pyvenv.cfg'
+        if (-not (Test-Path -LiteralPath $cfg)) { continue }
+        $lines = Get-Content -LiteralPath $cfg
+        $homeLine = $lines | Where-Object { $_ -match '^\s*home\s*=' } | Select-Object -First 1
+        if (-not $homeLine) { continue }
+        $homePath = ($homeLine -split '=', 2)[1].Trim()
+        if (Test-Path -LiteralPath (Join-Path $homePath 'python.exe')) { continue }
+        $resolved = Resolve-JunctionPath $homePath
+        if ($resolved -ne $homePath -and (Test-Path -LiteralPath (Join-Path $resolved 'python.exe'))) {
+            if ($ReportOnly) {
+                $result.Repairable += $tool.Name
+                Write-Host "  uv tool '$($tool.Name)': environment home points through a junction this session cannot traverse; a real run will repoint it to $resolved"
+            } else {
+                Copy-Item -LiteralPath $cfg "$cfg.bak-junction-home" -Force -ErrorAction SilentlyContinue
+                $lines = $lines | ForEach-Object {
+                    if ($_ -match '^\s*home\s*=') { "home = $resolved" } else { $_ }
+                }
+                Set-Content -LiteralPath $cfg -Value $lines -Encoding ascii
+                $result.Repaired += $tool.Name
+                Write-Host "  uv tool '$($tool.Name)': repointed environment home from junction $homePath to $resolved (backup: pyvenv.cfg.bak-junction-home)"
+            }
+        } else {
+            $result.Broken += $tool.Name
+            Write-Host "  uv tool '$($tool.Name)': environment home $homePath has no reachable python.exe and no junction target fixes it"
+        }
+    }
+    return $result
 }
 
 $stateDir = Join-Path $env:LOCALAPPDATA 'windows-upgrade-all'
@@ -299,11 +363,27 @@ if ($NoExtras) {
     }
     if (Test-Cmd 'uv') {
         if ($Check) {
+            $uvRepair = Repair-UvToolHomes -ReportOnly
             & uv tool list
-            Add-Result 'uv tools' 'OK' 'installed tools listed above'
+            if ($uvRepair.Broken.Count -gt 0) {
+                Add-Result 'uv tools' 'FAIL' ("broken environment(s): {0} - reinstall with 'uv tool install <name> --reinstall'" -f ($uvRepair.Broken -join ', '))
+            } elseif ($uvRepair.Repairable.Count -gt 0) {
+                Add-Result 'uv tools' 'OK' ("installed tools listed above; {0} environment home(s) will be repointed off a junction on a real run: {1}" -f $uvRepair.Repairable.Count, ($uvRepair.Repairable -join ', '))
+            } else {
+                Add-Result 'uv tools' 'OK' 'installed tools listed above'
+            }
         } else {
+            $uvRepair = Repair-UvToolHomes
             & uv tool upgrade --all
-            Add-Result 'uv tools' $(if ($LASTEXITCODE -eq 0) {'OK'} else {'FAIL'}) "exit $LASTEXITCODE"
+            $uvRc = $LASTEXITCODE
+            if ($uvRc -eq 0 -and $uvRepair.Broken.Count -eq 0) {
+                $repairNote = if ($uvRepair.Repaired.Count -gt 0) { "; repointed junction home(s): $($uvRepair.Repaired -join ', ')" } else { '' }
+                Add-Result 'uv tools' 'OK' "all tools upgraded$repairNote"
+            } elseif ($uvRepair.Broken.Count -gt 0) {
+                Add-Result 'uv tools' 'FAIL' ("broken environment(s): {0} - reinstall with 'uv tool install <name> --reinstall' (uv exit {1})" -f ($uvRepair.Broken -join ', '), $uvRc)
+            } else {
+                Add-Result 'uv tools' 'FAIL' "uv tool upgrade --all exit $uvRc"
+            }
         }
     }
     if (Test-Cmd 'dotnet') {

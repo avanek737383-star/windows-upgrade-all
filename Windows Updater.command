@@ -42,11 +42,17 @@ trap 'echo ""; echo "🛑 Windows Updater stopped."; close_this_tab; exit 130' I
 echo "🪟 Windows Updater — connecting to FREEHPGAMER over Tailscale..."
 echo "   (If the PC is asleep/offline this will time out in ~10s.)"
 echo ""
-# The perl filter strips the clear-screen / cursor-home / title
-# sequences Windows' conhost emits when the SSH PTY session starts
-# (ESC[2J, ESC[H, OSC title, win32-input/focus modes). Left in,
-# Terminal.app scrolls the banner up and leaves a screenful of
-# blank rows between it and the updater output. Everything else -
+# The perl filter neutralizes the screen-control sequences Windows'
+# conhost emits over the SSH PTY. Left in, Terminal.app interprets
+# them against its own screen and the copied/scrolled output comes
+# out interleaved: the clear-screen/home at session start leaves a
+# screenful of blank rows, and conhost's absolute cursor moves
+# (ESC[row;1H, which it uses instead of blank lines before colored
+# headings) overwrite earlier lines - Andrew's Dec 15, 2026 run had
+# the "Windows Upgrade All" header and log path surface halfway
+# down, merged into the WSL heading. So: strip clear/home/title/
+# win32-input modes, and translate absolute cursor positioning to
+# newlines (blank line + heading, as intended). Everything else -
 # colors, winget progress bars, prompts - passes through untouched,
 # chunk by chunk, so progress stays live. A trailing partial escape
 # sequence is held back until the next chunk completes it.
@@ -54,7 +60,7 @@ ssh -t -o ConnectTimeout=10 "$WIN_HOST" \
   "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AI\\windows-upgrade-all\\upgrade-all.ps1 $*" \
   | perl -e '
       $| = 1; binmode STDIN; binmode STDOUT;
-      $buf = "";
+      $buf = ""; $last = "\n";
       while (1) {
         $n = sysread(STDIN, $chunk, 8192);
         last if !defined $n or $n == 0;
@@ -67,7 +73,19 @@ ssh -t -o ConnectTimeout=10 "$WIN_HOST" \
         $buf =~ s/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)//g;
         $buf =~ s/\x1b\[(?:2J|3J|H|1;1H)//g;
         $buf =~ s/\x1b\[\?(?:9001|1004)[hl]//g;
-        print $buf;
+        # Absolute cursor position -> newline(s). Track the last
+        # emitted character so a move right after a newline does not
+        # stack up extra blank lines.
+        $out = "";
+        while ($buf =~ /\G(.*?)\x1b\[(\d+);(\d+)[Hf]/gcs) {
+          $out .= $1;
+          $prev = length($out) ? substr($out, -1) : $last;
+          $out .= ($prev eq "\n") ? "\r\n" : "\r\n\r\n";
+        }
+        $buf =~ /\G(.*)\z/gcs;
+        $out .= $1;
+        print $out;
+        $last = substr($out, -1) if length $out;
         $buf = $hold;
       }
       print $buf if length $buf;
