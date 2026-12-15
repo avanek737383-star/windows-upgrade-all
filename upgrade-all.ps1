@@ -1,0 +1,388 @@
+<#
+.SYNOPSIS
+  Windows Upgrade All v1.0.0 - the Windows counterpart of Mac Upgrade All.
+  One command that updates everything it can find, and honestly lists
+  what it cannot force.
+
+.DESCRIPTION
+  Every run re-scans the machine, so installing/uninstalling software
+  just rolls with it - nothing is hardcoded:
+    1. Inventory scan (registry uninstall entries, diffed vs last run:
+       new installs and uninstalls are named)
+    2. winget upgrade --all --include-unknown (pins respected unless
+       -IncludePinned; pinned packages are listed, never hidden)
+    3. WSL: wsl --update, then package upgrades inside every distro
+       (apt/dnf/pacman/apk auto-detected, run as root so no sudo
+       password prompt; docker-desktop distros skipped)
+    4. Extra managers, only if actually installed: Chocolatey, Scoop,
+       npm global, uv tools, .NET global tools, cargo (cargo-update).
+       pip outdated packages are reported, only pip itself is upgraded
+       (bulk-upgrading a Python env can break things that depend on it).
+    5. Windows Update: pending updates are always listed; installing
+       them needs -WindowsUpdate or answering yes at the prompt.
+       -Yes alone never installs Windows updates and never reboots.
+
+  A failing step never aborts the rest. Per-step [ OK ]/[FAIL]/[SKIP]
+  progress, a summary table, and a transcript log under
+  %LOCALAPPDATA%\windows-upgrade-all\logs\.
+
+  Note on running over SSH (e.g. from the Mac "Windows Updater.command"):
+  installers that demand an interactive UAC prompt can fail in an SSH
+  session. Those show up as a winget [FAIL] with the exit code - rerun
+  from the desktop for those, everything else still updated.
+
+.PARAMETER Check
+  Report only. Nothing is upgraded. (Inventory + log files still save,
+  and WSL distros are briefly started to count pending packages, then
+  stopped again if they were stopped before.)
+.PARAMETER Yes
+  No prompts. Windows Update install is skipped unless -WindowsUpdate.
+.PARAMETER WindowsUpdate
+  Also download and install pending Windows updates (may need a reboot
+  afterwards - reported, never forced).
+.PARAMETER IncludePinned
+  Include winget-pinned packages in the upgrade.
+.PARAMETER NoWinget
+  Skip the winget step.
+.PARAMETER NoWsl
+  Skip the WSL step.
+.PARAMETER NoExtras
+  Skip Chocolatey/Scoop/npm/uv/.NET/cargo/pip detection.
+#>
+[CmdletBinding()]
+param(
+    [switch]$Check,
+    [switch]$Yes,
+    [switch]$WindowsUpdate,
+    [switch]$IncludePinned,
+    [switch]$NoWinget,
+    [switch]$NoWsl,
+    [switch]$NoExtras,
+    [switch]$Help
+)
+
+$Version = '1.0.0'
+$ErrorActionPreference = 'Continue'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+$env:WSL_UTF8 = '1'
+
+if ($Help) {
+    Get-Help $PSCommandPath -Detailed
+    exit 0
+}
+
+$script:Results = @()
+function Add-Result {
+    param([string]$Name, [string]$Status, [string]$Detail)
+    $script:Results += [pscustomobject]@{ Name = $Name; Status = $Status; Detail = $Detail }
+    Write-Host ("[{0}] {1} - {2}" -f $Status.PadLeft(4), $Name, $Detail)
+}
+function Write-Step {
+    param([string]$Text)
+    Write-Host ''
+    Write-Host "=== $Text ===" -ForegroundColor Cyan
+}
+function Test-Cmd {
+    param([string]$Name)
+    return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+$stateDir = Join-Path $env:LOCALAPPDATA 'windows-upgrade-all'
+$logDir = Join-Path $stateDir 'logs'
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$logFile = Join-Path $logDir ("upgrade-all-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+try { Start-Transcript -Path $logFile | Out-Null } catch { }
+
+$mode = if ($Check) { 'CHECK (report only, nothing will be upgraded)' } else { 'UPGRADE' }
+Write-Host "Windows Upgrade All v$Version - $mode - $env:COMPUTERNAME - $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
+Write-Host "Log: $logFile"
+
+try {
+
+# ---------------------------------------------------------------- inventory
+Write-Step 'Inventory scan (dynamic - rolls with installs/uninstalls)'
+$uninstallPaths = @(
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$apps = @()
+foreach ($p in $uninstallPaths) {
+    $apps += Get-ItemProperty $p -ErrorAction SilentlyContinue |
+        Where-Object { $_.DisplayName } |
+        ForEach-Object { "{0}`t{1}" -f $_.DisplayName.Trim(), $_.DisplayVersion }
+}
+$apps = $apps | Sort-Object -Unique
+$inventoryFile = Join-Path $stateDir 'inventory.tsv'
+$previous = @()
+if (Test-Path $inventoryFile) { $previous = Get-Content $inventoryFile }
+if ($previous.Count -gt 0) {
+    $prevNames = $previous | ForEach-Object { ($_ -split "`t")[0] }
+    $currNames = $apps | ForEach-Object { ($_ -split "`t")[0] }
+    $newApps = $currNames | Where-Object { $prevNames -notcontains $_ }
+    $goneApps = $prevNames | Where-Object { $currNames -notcontains $_ }
+    foreach ($n in ($newApps | Select-Object -First 20)) { Write-Host "  [NEW] $n" }
+    foreach ($n in ($goneApps | Select-Object -First 20)) { Write-Host "  [GONE] $n" }
+    if (-not $newApps -and -not $goneApps) { Write-Host '  No installs/uninstalls since last run.' }
+    Add-Result 'Inventory' 'OK' ("{0} installed programs scanned, {1} new, {2} gone since last run" -f $apps.Count, @($newApps).Count, @($goneApps).Count)
+} else {
+    Add-Result 'Inventory' 'OK' ("{0} installed programs scanned, baseline saved" -f $apps.Count)
+}
+$apps | Set-Content -Path $inventoryFile -Encoding UTF8
+
+$managers = @()
+foreach ($c in 'winget','wsl','choco','scoop','npm','uv','dotnet','cargo','pip') {
+    if (Test-Cmd $c) { $managers += $c }
+}
+Write-Host "  Managers detected: $($managers -join ', ')"
+
+# ------------------------------------------------------------------- winget
+if ($NoWinget) {
+    Add-Result 'winget' 'SKIP' '-NoWinget'
+} elseif (-not (Test-Cmd 'winget')) {
+    Add-Result 'winget' 'SKIP' 'winget not installed'
+} else {
+    Write-Step 'winget (upgrade --all --include-unknown)'
+    if (-not $Check) {
+        & winget source update --accept-source-agreements
+    }
+    $upgradeList = & winget upgrade --include-unknown --accept-source-agreements
+    $upgradeList | ForEach-Object { Write-Host $_ }
+    $pending = @($upgradeList | Where-Object { $_ -match '\s(winget|msstore)\s*$' }).Count
+    $pinList = & winget pin list
+    $pins = @($pinList | Where-Object { $_ -match '\s(winget|msstore)\s+(Pinning|Blocking|Gating)\s*$' })
+    if ($pins.Count -gt 0) {
+        Write-Host "  Pinned packages (respected unless -IncludePinned):"
+        $pinList | ForEach-Object { Write-Host "  $_" }
+    }
+    if ($Check) {
+        Add-Result 'winget' 'OK' "$pending upgrade(s) available, $($pins.Count) pinned"
+    } elseif ($pending -eq 0 -and -not $IncludePinned) {
+        Add-Result 'winget' 'OK' 'everything already up to date'
+    } else {
+        $wingetArgs = @('upgrade','--all','--include-unknown',
+            '--accept-package-agreements','--accept-source-agreements',
+            '--silent','--disable-interactivity')
+        if ($IncludePinned) { $wingetArgs += '--include-pinned' }
+        & winget @wingetArgs
+        if ($LASTEXITCODE -eq 0) {
+            Add-Result 'winget' 'OK' "$pending package(s) upgraded"
+        } else {
+            Add-Result 'winget' 'FAIL' ("winget exited {0} - some packages may still have upgraded; admin/UAC installers can fail over SSH, rerun from the desktop for those" -f $LASTEXITCODE)
+        }
+    }
+}
+
+# ---------------------------------------------------------------------- WSL
+if ($NoWsl) {
+    Add-Result 'WSL' 'SKIP' '-NoWsl'
+} elseif (-not (Test-Cmd 'wsl')) {
+    Add-Result 'WSL' 'SKIP' 'WSL not installed'
+} else {
+    Write-Step 'WSL (kernel/runtime + packages inside each distro)'
+    $distros = @(& wsl --list --quiet | ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -and $_ -notmatch '^docker-desktop' })
+    $verbose = (& wsl --list --verbose) -join "`n"
+    if ($distros.Count -eq 0) {
+        Add-Result 'WSL' 'SKIP' 'no distros installed'
+    } else {
+        Write-Host "  Distros: $($distros -join ', ')"
+        if ($Check) {
+            (& wsl --version | Select-Object -First 1) | ForEach-Object { Write-Host "  $_" }
+            foreach ($d in $distros) {
+                $wasStopped = $verbose -match ("(?m)^\*?\s*{0}\s+Stopped" -f [regex]::Escape($d))
+                $count = & wsl -d $d -u root -- sh -c 'if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | wc -l; else echo n/a; fi'
+                Write-Host "  $d : $count package(s) upgradable (per last package-list update inside the distro)"
+                if ($wasStopped) { & wsl --terminate $d | Out-Null }
+            }
+            Add-Result 'WSL' 'OK' ("{0} distro(s) checked: {1}" -f $distros.Count, ($distros -join ', '))
+        } else {
+            & wsl --update
+            $wslUpdateRc = $LASTEXITCODE
+            $distroResults = @()
+            foreach ($d in $distros) {
+                $wasStopped = $verbose -match ("(?m)^\*?\s*{0}\s+Stopped" -f [regex]::Escape($d))
+                Write-Host "  --- $d ---"
+                $mgr = (& wsl -d $d -u root -- sh -c 'command -v apt-get || command -v dnf || command -v pacman || command -v apk') |
+                    Select-Object -First 1
+                $cmd = $null
+                if ($mgr -match 'apt-get') {
+                    $cmd = 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::="--force-confold" dist-upgrade && apt-get -y autoremove'
+                } elseif ($mgr -match 'dnf') {
+                    $cmd = 'dnf -y upgrade'
+                } elseif ($mgr -match 'pacman') {
+                    $cmd = 'pacman -Syu --noconfirm'
+                } elseif ($mgr -match 'apk') {
+                    $cmd = 'apk update && apk upgrade'
+                }
+                if (-not $cmd) {
+                    $distroResults += "$d no known package manager"
+                } else {
+                    & wsl -d $d -u root -- sh -c $cmd
+                    if ($LASTEXITCODE -eq 0) { $distroResults += "$d upgraded" }
+                    else { $distroResults += "$d FAILED (exit $LASTEXITCODE)" }
+                }
+                if ($wasStopped) { & wsl --terminate $d | Out-Null }
+            }
+            $failed = $distroResults | Where-Object { $_ -match 'FAILED' }
+            if ($wslUpdateRc -ne 0) {
+                Add-Result 'WSL' 'FAIL' ("wsl --update exited {0}; distros: {1}" -f $wslUpdateRc, ($distroResults -join '; '))
+            } elseif ($failed) {
+                Add-Result 'WSL' 'FAIL' ($distroResults -join '; ')
+            } else {
+                Add-Result 'WSL' 'OK' ("runtime updated; " + ($distroResults -join '; '))
+            }
+        }
+    }
+}
+
+# ------------------------------------------------------------------- extras
+if ($NoExtras) {
+    Add-Result 'Extras' 'SKIP' '-NoExtras'
+} else {
+    Write-Step 'Extra managers (only ones actually installed run)'
+
+    if (Test-Cmd 'choco') {
+        if ($Check) { & choco outdated }
+        else { & choco upgrade all -y }
+        Add-Result 'Chocolatey' $(if ($LASTEXITCODE -eq 0) {'OK'} else {'FAIL'}) "exit $LASTEXITCODE"
+    }
+    if (Test-Cmd 'scoop') {
+        if ($Check) { & scoop status }
+        else { & scoop update; & scoop update '*' }
+        Add-Result 'Scoop' $(if ($LASTEXITCODE -eq 0) {'OK'} else {'FAIL'}) "exit $LASTEXITCODE"
+    }
+    if (Test-Cmd 'npm') {
+        if ($Check) {
+            & npm outdated -g
+            Add-Result 'npm global' 'OK' 'outdated list above (empty = current)'
+        } else {
+            & npm update -g
+            Add-Result 'npm global' $(if ($LASTEXITCODE -eq 0) {'OK'} else {'FAIL'}) "exit $LASTEXITCODE"
+        }
+    }
+    if (Test-Cmd 'uv') {
+        if ($Check) {
+            & uv tool list
+            Add-Result 'uv tools' 'OK' 'installed tools listed above'
+        } else {
+            & uv tool upgrade --all
+            Add-Result 'uv tools' $(if ($LASTEXITCODE -eq 0) {'OK'} else {'FAIL'}) "exit $LASTEXITCODE"
+        }
+    }
+    if (Test-Cmd 'dotnet') {
+        $sdks = @(& dotnet --list-sdks | Where-Object { $_ -match '\S' })
+        if ($sdks.Count -eq 0) {
+            Add-Result '.NET tools' 'SKIP' 'dotnet runtime present but no SDK installed'
+            $tools = $null
+        } else {
+        $tools = @(& dotnet tool list --global | Select-Object -Skip 2 |
+            ForEach-Object { ($_ -split '\s+')[0] } | Where-Object { $_ })
+        if ($tools.Count -eq 0) {
+            Add-Result '.NET tools' 'SKIP' 'no global tools installed'
+        } elseif ($Check) {
+            Add-Result '.NET tools' 'OK' ("{0} global tool(s): {1}" -f $tools.Count, ($tools -join ', '))
+        } else {
+            $toolFails = 0
+            foreach ($t in $tools) {
+                & dotnet tool update --global $t
+                if ($LASTEXITCODE -ne 0) { $toolFails++ }
+            }
+            Add-Result '.NET tools' $(if ($toolFails -eq 0) {'OK'} else {'FAIL'}) ("{0} tool(s), {1} failed" -f $tools.Count, $toolFails)
+        }
+        }
+    }
+    if (Test-Cmd 'cargo') {
+        if (Test-Cmd 'cargo-install-update') {
+            if (-not $Check) { & cargo install-update -a }
+            Add-Result 'cargo' $(if ($LASTEXITCODE -eq 0) {'OK'} else {'FAIL'}) "exit $LASTEXITCODE"
+        } else {
+            Add-Result 'cargo' 'SKIP' 'cargo-update not installed (cargo install cargo-update to enable)'
+        }
+    }
+    if (Test-Cmd 'pip') {
+        $outdated = @(& pip list --outdated --format=columns | Select-Object -Skip 2 |
+            Where-Object { $_ -match '\S' })
+        if ($Check) {
+            Add-Result 'pip' 'OK' ("{0} outdated package(s) reported only - bulk pip upgrades can break dependent apps, upgrade pip itself on a real run" -f $outdated.Count)
+        } else {
+            & python -m pip install --upgrade pip
+            Add-Result 'pip' $(if ($LASTEXITCODE -eq 0) {'OK'} else {'FAIL'}) ("pip itself upgraded; {0} other outdated package(s) left alone on purpose" -f $outdated.Count)
+        }
+    }
+}
+
+# ------------------------------------------------------------ Windows Update
+Write-Step 'Windows Update'
+try {
+    $session = New-Object -ComObject Microsoft.Update.Session
+    $searcher = $session.CreateUpdateSearcher()
+    $search = $searcher.Search('IsInstalled=0 and IsHidden=0')
+    $pendingUpdates = $search.Updates
+    if ($pendingUpdates.Count -eq 0) {
+        Add-Result 'Windows Update' 'OK' 'no pending updates'
+    } else {
+        for ($i = 0; $i -lt $pendingUpdates.Count; $i++) {
+            Write-Host "  - $($pendingUpdates.Item($i).Title)"
+        }
+        $installWU = $false
+        if ($Check) {
+            Add-Result 'Windows Update' 'OK' ("{0} pending update(s) listed above (not installed in check mode)" -f $pendingUpdates.Count)
+        } elseif ($WindowsUpdate) {
+            $installWU = $true
+        } elseif (-not $Yes) {
+            $answer = Read-Host "Install these $($pendingUpdates.Count) Windows update(s) now? May require a reboot afterwards [y/N]"
+            $installWU = ($answer -match '^[yY]')
+            if (-not $installWU) {
+                Add-Result 'Windows Update' 'SKIP' ("{0} pending, declined at prompt (rerun with -WindowsUpdate to install)" -f $pendingUpdates.Count)
+            }
+        } else {
+            Add-Result 'Windows Update' 'SKIP' ("{0} pending; -Yes alone never installs Windows updates (add -WindowsUpdate)" -f $pendingUpdates.Count)
+        }
+        if ($installWU) {
+            $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+            for ($i = 0; $i -lt $pendingUpdates.Count; $i++) {
+                $u = $pendingUpdates.Item($i)
+                if (-not $u.EulaAccepted) { $u.AcceptEula() }
+                $toInstall.Add($u) | Out-Null
+            }
+            Write-Host '  Downloading...'
+            $downloader = $session.CreateUpdateDownloader()
+            $downloader.Updates = $toInstall
+            $downloader.Download() | Out-Null
+            Write-Host '  Installing...'
+            $installer = $session.CreateUpdateInstaller()
+            $installer.Updates = $toInstall
+            $installResult = $installer.Install()
+            $rebootNote = if ($installResult.RebootRequired) { ' - REBOOT REQUIRED to finish' } else { '' }
+            Add-Result 'Windows Update' $(if ($installResult.ResultCode -eq 2) {'OK'} else {'FAIL'}) ("install result code {0}{1}" -f $installResult.ResultCode, $rebootNote)
+        }
+    }
+} catch {
+    Add-Result 'Windows Update' 'FAIL' ("update search failed: {0}" -f $_.Exception.Message)
+}
+
+# ------------------------------------------------------------------ summary
+Write-Step 'Summary'
+$script:Results | Format-Table -AutoSize Name, Status, Detail | Out-String | Write-Host
+
+$rebootPending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
+    (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+if ($rebootPending) {
+    Write-Host 'NOTE: Windows says a reboot is pending to finish earlier updates.' -ForegroundColor Yellow
+}
+$failCount = @($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count
+if ($Check) {
+    Write-Host 'Check only - nothing was upgraded. Run without -Check to upgrade.'
+} elseif ($failCount -eq 0) {
+    Write-Host 'All steps finished clean.'
+} else {
+    Write-Host "$failCount step(s) failed - see [FAIL] lines above and the log: $logFile" -ForegroundColor Yellow
+}
+
+} finally {
+    try { Stop-Transcript | Out-Null } catch { }
+}
+
+if (@($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0) { exit 1 }
+exit 0

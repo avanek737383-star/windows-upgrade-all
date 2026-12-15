@@ -1,0 +1,69 @@
+# Windows Upgrade All
+
+The Windows counterpart of Mac Upgrade All: one command that updates
+everything it can find on FREEHPGAMER, and honestly lists what it
+cannot force. Built Dec 15, 2026, after Andrew asked for the same
+thing on Windows — especially WSL, which otherwise only updates when
+someone remembers to do it by hand.
+
+## Run it
+
+From the Mac: double-click **Windows Updater** in MyApps. It SSHes to
+FREEHPGAMER over Tailscale (key auth, no password prompt) and streams
+the run into the Terminal window; Enter closes the tab when done.
+
+On the PC itself:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\AI\windows-upgrade-all\upgrade-all.ps1
+```
+
+Flags: `-Check` (report only), `-Yes` (no prompts), `-WindowsUpdate`
+(also install Windows updates), `-IncludePinned`, `-NoWinget`,
+`-NoWsl`, `-NoExtras`, `-Help`.
+
+## What it does (dynamic scan, every run)
+
+Nothing is hardcoded — each run re-scans, so installing/uninstalling
+software just rolls with it:
+
+1. **Inventory** — registry uninstall entries, diffed against last
+   run; new installs and uninstalls are named.
+2. **winget** — `upgrade --all --include-unknown`. Pinned packages are
+   listed and respected unless `-IncludePinned`.
+3. **WSL** — `wsl --update`, then package upgrades inside every distro
+   (apt/dnf/pacman/apk auto-detected, run as root so no sudo prompt;
+   docker-desktop distros skipped; distros that were stopped are
+   stopped again after).
+4. **Extra managers, only if installed** — Chocolatey, Scoop, npm
+   global, uv tools, .NET global tools, cargo (needs cargo-update).
+   pip outdated packages are reported; only pip itself is upgraded,
+   because bulk-upgrading a Python env can break dependent apps.
+5. **Windows Update** — pending updates always listed; installing
+   needs `-WindowsUpdate` or a yes at the prompt. `-Yes` alone never
+   installs them, and the script never reboots — a pending reboot is
+   reported at the end.
+
+A failing step never aborts the rest. Per-step `[ OK ]` / `[FAIL]` /
+`[SKIP]`, summary table, transcript log in
+`%LOCALAPPDATA%\windows-upgrade-all\logs\`.
+
+## Honest limits
+
+- Over SSH (the Mac launcher), installers that demand an interactive
+  UAC prompt can fail. Those surface as a winget `[FAIL]` with the
+  exit code; rerun from the desktop for those. Everything else still
+  updated.
+- `-Check` starts WSL distros briefly to count pending packages
+  (per the distro's last package-list update), then stops them again
+  if they were stopped before. No packages change in check mode.
+
+## Files
+
+- `upgrade-all.ps1` — the updater (lives on the PC at
+  `C:\AI\windows-upgrade-all\`)
+- `Windows Updater.command` — Mac MyApps launcher (source copy; the
+  live one is in `~/Applications/MyApps Folders/MyApps/` with a
+  Windows-logo icon — edit it in place, never replace it, or the icon
+  strips)
+- `VERSION` — version tracker (1.0.0)
