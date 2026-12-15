@@ -34,7 +34,14 @@ software just rolls with it:
 3. **WSL** — `wsl --update`, then package upgrades inside every distro
    (apt/dnf/pacman/apk auto-detected, run as root so no sudo prompt;
    docker-desktop distros skipped; distros that were stopped are
-   stopped again after).
+   stopped again after). **Homebrew inside a distro** is auto-detected
+   every run (PATH, `/home/linuxbrew/.linuxbrew`, or `~/.linuxbrew`)
+   and updated as the distro's default user — brew refuses root —
+   with `brew update` + `brew upgrade` + `brew cleanup`; `-Check`
+   reports outdated formulae. As of Dec 15, 2026 brew is **not**
+   actually installed in the Debian distro (verified: no binary, no
+   linuxbrew directory), so runs report that honestly until it is
+   installed, after which coverage expands automatically.
 4. **Extra managers, only if installed** — Chocolatey, Scoop, npm
    global, uv tools, .NET global tools, cargo (needs cargo-update).
    pip outdated packages are reported; only pip itself is upgraded,
@@ -66,4 +73,5 @@ A failing step never aborts the rest. Per-step `[ OK ]` / `[FAIL]` /
   live one is in `~/Applications/MyApps Folders/MyApps/` with a
   Windows-logo icon — edit it in place, never replace it, or the icon
   strips)
-- `VERSION` — version tracker (1.0.0)
+- `VERSION` — version tracker (1.1.0; 1.1.0 added WSL Homebrew
+  detection/update)

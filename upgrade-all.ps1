@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Windows Upgrade All v1.0.0 - the Windows counterpart of Mac Upgrade All.
+  Windows Upgrade All v1.1.0 - the Windows counterpart of Mac Upgrade All.
   One command that updates everything it can find, and honestly lists
   what it cannot force.
 
@@ -13,7 +13,12 @@
        -IncludePinned; pinned packages are listed, never hidden)
     3. WSL: wsl --update, then package upgrades inside every distro
        (apt/dnf/pacman/apk auto-detected, run as root so no sudo
-       password prompt; docker-desktop distros skipped)
+       password prompt; docker-desktop distros skipped). Homebrew
+       inside a distro is auto-detected too (PATH, the standard
+       /home/linuxbrew/.linuxbrew prefix, or ~/.linuxbrew) and run
+       as the distro's default user - brew refuses to run as root -
+       with brew update + brew upgrade + brew cleanup. If brew is
+       not installed in a distro, that is reported, not hidden.
     4. Extra managers, only if actually installed: Chocolatey, Scoop,
        npm global, uv tools, .NET global tools, cargo (cargo-update).
        pip outdated packages are reported, only pip itself is upgraded
@@ -61,7 +66,7 @@ param(
     [switch]$Help
 )
 
-$Version = '1.0.0'
+$Version = '1.1.0'
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $env:WSL_UTF8 = '1'
@@ -193,6 +198,18 @@ if ($NoWsl) {
                 $wasStopped = $verbose -match ("(?m)^\*?\s*{0}\s+Stopped" -f [regex]::Escape($d))
                 $count = & wsl -d $d -u root -- sh -c 'if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | wc -l; else echo n/a; fi'
                 Write-Host "  $d : $count package(s) upgradable (per last package-list update inside the distro)"
+                # Homebrew inside the distro: detect as the default user
+                # (brew refuses root). Standard Linuxbrew prefix + ~/.linuxbrew
+                # are checked directly because a non-login sh may not have
+                # brew on PATH yet.
+                $brewCheck = @(& wsl -d $d -- sh -c 'brew_bin=$(command -v brew 2>/dev/null || true); [ -z "$brew_bin" ] && [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -z "$brew_bin" ] && [ -x "$HOME/.linuxbrew/bin/brew" ] && brew_bin="$HOME/.linuxbrew/bin/brew"; if [ -z "$brew_bin" ]; then echo not-installed; else echo "found:$brew_bin"; "$brew_bin" outdated 2>/dev/null; fi')
+                if ($brewCheck.Count -eq 0 -or $brewCheck[0] -eq 'not-installed') {
+                    Write-Host "  $d : Homebrew not installed in this distro (nothing to update; install it and future runs pick it up automatically)"
+                } else {
+                    $brewOutdated = @($brewCheck | Select-Object -Skip 1 | Where-Object { $_ -match '\S' })
+                    Write-Host "  $d : Homebrew found ($($brewCheck[0] -replace '^found:','')), $($brewOutdated.Count) formula(e) outdated (per last brew update)"
+                    foreach ($line in $brewOutdated) { Write-Host "    $line" }
+                }
                 if ($wasStopped) { & wsl --terminate $d | Out-Null }
             }
             Add-Result 'WSL' 'OK' ("{0} distro(s) checked: {1}" -f $distros.Count, ($distros -join ', '))
@@ -221,6 +238,20 @@ if ($NoWsl) {
                     & wsl -d $d -u root -- sh -c $cmd
                     if ($LASTEXITCODE -eq 0) { $distroResults += "$d upgraded" }
                     else { $distroResults += "$d FAILED (exit $LASTEXITCODE)" }
+                }
+                # Homebrew inside the distro, as the default user (brew
+                # refuses root). Detected fresh every run, so installing
+                # brew later expands coverage automatically.
+                $brewBin = (& wsl -d $d -- sh -c 'brew_bin=$(command -v brew 2>/dev/null || true); [ -z "$brew_bin" ] && [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -z "$brew_bin" ] && [ -x "$HOME/.linuxbrew/bin/brew" ] && brew_bin="$HOME/.linuxbrew/bin/brew"; printf %s "$brew_bin"') |
+                    Select-Object -First 1
+                if (-not $brewBin) {
+                    Write-Host "  $d : Homebrew not installed in this distro, skipping brew"
+                    $distroResults += "$d brew not installed"
+                } else {
+                    Write-Host "  $d : Homebrew found at $brewBin - brew update + upgrade + cleanup"
+                    & wsl -d $d -- sh -c 'brew_bin=$(command -v brew 2>/dev/null || true); [ -z "$brew_bin" ] && [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && brew_bin=/home/linuxbrew/.linuxbrew/bin/brew; [ -z "$brew_bin" ] && [ -x "$HOME/.linuxbrew/bin/brew" ] && brew_bin="$HOME/.linuxbrew/bin/brew"; HOMEBREW_NO_ANALYTICS=1 "$brew_bin" update && HOMEBREW_NO_ANALYTICS=1 "$brew_bin" upgrade && "$brew_bin" cleanup'
+                    if ($LASTEXITCODE -eq 0) { $distroResults += "$d brew upgraded" }
+                    else { $distroResults += "$d brew FAILED (exit $LASTEXITCODE)" }
                 }
                 if ($wasStopped) { & wsl --terminate $d | Out-Null }
             }
