@@ -8,9 +8,19 @@ someone remembers to do it by hand.
 
 ## Run it
 
-From the Mac: double-click **Windows Updater** in MyApps. It SSHes to
-FREEHPGAMER over Tailscale (key auth, no password prompt) and streams
-the run into the Terminal window; Enter closes the tab when done.
+From the Mac: double-click **Windows Updater** in MyApps. It asks
+whether to install pending Windows updates, then starts the run
+**detached on FREEHPGAMER** (`run-detached.ps1`, a WMI-owned
+supervisor) and streams its output log into the Terminal window by
+byte offset; Enter closes the tab when done. If the connection drops
+mid-run — winget upgrading Tailscale restarts tailscaled and kills
+SSH, which ended the Dec 18, 2026 run after 1 of 12 upgrades — the
+launcher soft-retries: reconnects and resumes streaming exactly
+where it left off, because the run itself never noticed. A worker
+that dies without a done-ack is relaunched once under the same run
+id. Ctrl+C only stops watching; reattach with
+`Windows Updater.command -Reattach <run-id>` (the id is printed at
+launch). Run state/logs: `%LOCALAPPDATA%\windows-upgrade-all\runs\`.
 
 On the PC itself:
 
@@ -77,11 +87,14 @@ A failing step never aborts the rest. Per-step `[ OK ]` / `[FAIL]` /
 
 - `upgrade-all.ps1` — the updater (lives on the PC at
   `C:\AI\windows-upgrade-all\`)
+- `run-detached.ps1` — detached supervisor: idempotent launch + ack,
+  heartbeat status, output log, offset polling for the Mac launcher
 - `Windows Updater.command` — Mac MyApps launcher (source copy; the
   live one is in `~/Applications/MyApps Folders/MyApps/` with a
   Windows-logo icon — edit it in place, never replace it, or the icon
   strips)
-- `VERSION` — version tracker (1.1.3; 1.1.0 added WSL Homebrew
+- `VERSION` — version tracker (1.2.0; 1.2.0 detached soft-retry
+  supervisor + ack/reconnect launcher, 1.1.3 translates
   detection/update, 1.1.1 fixed its detection quoting, 1.1.2 fixed
   launcher blank-spacing from stacked clear-screens, 1.1.3 translates
   conhost absolute cursor moves to newlines in the launcher — they

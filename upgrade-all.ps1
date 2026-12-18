@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Windows Upgrade All v1.1.3 - the Windows counterpart of Mac Upgrade All.
+  Windows Upgrade All v1.2.0 - the Windows counterpart of Mac Upgrade All.
   One command that updates everything it can find, and honestly lists
   what it cannot force.
 
@@ -36,6 +36,13 @@
   session. Those show up as a winget [FAIL] with the exit code - rerun
   from the desktop for those, everything else still updated.
 
+  Since v1.2.0 the Mac launcher does not run this script over SSH
+  directly: run-detached.ps1 supervises it as a WMI-owned detached
+  process with an ack/status/output-log per run, and the Mac streams
+  the log by offset with soft-retry reconnects. That way winget
+  upgrading Tailscale (tailscaled restarts, SSH dies) no longer kills
+  the run mid-list, as it did Dec 18, 2026 after 1 of 12 upgrades.
+
 .PARAMETER Check
   Report only. Nothing is upgraded. (Inventory + log files still save,
   and WSL distros are briefly started to count pending packages, then
@@ -66,7 +73,7 @@ param(
     [switch]$Help
 )
 
-$Version = '1.1.3'
+$Version = '1.2.0'
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $env:WSL_UTF8 = '1'
