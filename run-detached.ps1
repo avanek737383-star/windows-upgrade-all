@@ -45,7 +45,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Launch', 'Worker', 'Poll')]
+    [ValidateSet('Launch', 'Worker', 'Poll', 'Recover')]
     [string]$Mode,
 
     [Parameter(Mandatory = $true)]
@@ -102,7 +102,14 @@ function Get-RunState {
     if (-not $status) { return @{ State = 'missing'; Exit = $null } }
     $heartbeatAge = [int]((Get-Date) - [datetime]$status.heartbeat).TotalSeconds
     if ((Test-PidAlive $status.pid) -or $heartbeatAge -lt 30) {
-        return @{ State = 'running'; Exit = $null; Pid = $status.pid; HeartbeatAge = $heartbeatAge }
+        # Stale = worker alive (heartbeat fresh) but output.log silent
+        # 15+ min: a hung installer (Voicemod, Dec 18-19 2026) held
+        # the run hostage ~22h and every launch adopted it forever.
+        $out = Join-Path $Dir 'output.log'
+        $outAge = 999999
+        if (Test-Path -LiteralPath $out) { $outAge = [int]((Get-Date) - (Get-Item -LiteralPath $out).LastWriteTime).TotalSeconds }
+        if ($outAge -gt 900) { return @{ State = 'stale'; Exit = $null; Pid = $status.pid; HeartbeatAge = $heartbeatAge; OutputAge = $outAge } }
+        return @{ State = 'running'; Exit = $null; Pid = $status.pid; HeartbeatAge = $heartbeatAge; OutputAge = $outAge }
     }
     return @{ State = 'crashed'; Exit = $null; Pid = $status.pid; HeartbeatAge = $heartbeatAge }
 }
@@ -120,6 +127,19 @@ function Get-UpdaterSwitchArgs {
     if ($NoWsl) { $args += '-NoWsl' }
     if ($NoExtras) { $args += '-NoExtras' }
     return $args
+}
+
+if ($Mode -eq 'Recover') {
+    # Kill the worker process tree (hung installer included), mark the
+    # run done/recovered so no future launch adopts it again.
+    $status = Read-JsonFile $statusFile
+    if ($status -and $status.pid) {
+        & taskkill.exe /PID ([int]$status.pid) /T /F 2>$null | Out-Null
+    }
+    New-Item -ItemType Directory -Force -Path $runDir | Out-Null
+    Write-JsonAtomic $doneFile @{ runId = $RunId; exitCode = 124; recovered = $true; finished = (Get-Date).ToString('o') }
+    Write-Output "@@ACK state=recovered runId=$RunId"
+    exit 0
 }
 
 if ($Mode -eq 'Poll') {
@@ -186,6 +206,10 @@ if ($Mode -eq 'Worker') {
 New-Item -ItemType Directory -Force -Path $stateRoot | Out-Null
 
 $existing = Get-RunState $runDir
+if ($existing.State -eq 'stale') {
+    Write-Output "@@ACK state=stale runId=$RunId outputAge=$($existing.OutputAge)"
+    exit 0
+}
 if ($existing.State -eq 'running' -or $existing.State -eq 'done') {
     # Idempotent retry: the launch already happened, its ack just got
     # lost (or the Mac is reattaching). Never start a second copy.
@@ -209,6 +233,10 @@ foreach ($dir in (Get-ChildItem -LiteralPath $stateRoot -Directory -ErrorAction 
     $other = Get-RunState $dir.FullName
     if ($other.State -eq 'running') {
         Write-Output "@@ACK state=running runId=$($dir.Name) existing=1"
+        exit 0
+    }
+    if ($other.State -eq 'stale') {
+        Write-Output "@@ACK state=stale runId=$($dir.Name) outputAge=$($other.OutputAge)"
         exit 0
     }
 }
@@ -241,3 +269,4 @@ while ((Get-Date) -lt $deadline) {
 }
 Write-Output "@@ACK state=launch-timeout runId=$RunId pid=$($result.ProcessId)"
 exit 1
+

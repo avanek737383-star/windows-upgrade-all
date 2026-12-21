@@ -1,5 +1,11 @@
 #!/bin/bash
 # Windows Updater.command — MyApps launcher for Windows Upgrade All.
+# Foreground-default edition (Dec 19, 2026): runs directly over SSH
+# in this window (Ctrl+C stops it) UNLESS a Tailscale upgrade is
+# pending (or -Detached given) - only then detached, since tailscaled
+# restarting would kill the SSH session mid-run. A stale detached
+# run (no output 15+ min, e.g. hung Voicemod installer Dec 18-19)
+# prompts to kill/recover instead of being adopted forever.
 # Soft-retry edition (Dec 18, 2026): the run itself is detached on
 # FREEHPGAMER (run-detached.ps1, owned by WMI), and this window is
 # just a viewer. It launches the run, waits for the Windows-side ack,
@@ -11,8 +17,8 @@
 # without a done-ack, it is relaunched once under the same run id.
 # Ctrl+C stops watching (the run keeps going); reattach any time with
 #   Windows Updater.command -Reattach <run-id>
-# The Terminal window IS the app: summary shows, Enter closes its
-# own tab.
+# The Terminal window IS the app: summary shows, then the tab auto-closes
+# after a 5s countdown (any key keeps it open).
 # Extra args pass through: -Check -Yes -WindowsUpdate -IncludePinned
 # -NoWinget -NoWsl -NoExtras.
 # No `clear` here: Terminal.app turns a clear into a screenful of
@@ -23,7 +29,7 @@ MY_TTY="$(tty 2>/dev/null)"
 
 close_this_tab() {
   if [ -z "$MY_TTY" ] || [ "$MY_TTY" = "not a tty" ]; then return 0; fi
-  ( trap '' HUP; sleep 1; osascript - "$MY_TTY" >/dev/null 2>&1 <<'APPLESCRIPT'
+  ( trap '' HUP; sleep 1; osascript - "$MY_TTY" >>"$HOME/Library/Logs/myapps-autoclose.log" 2>&1 <<'APPLESCRIPT'
 on run argv
   set targetTTY to item 1 of argv
   tell application "Terminal"
@@ -45,14 +51,31 @@ on run argv
   end tell
 end run
 APPLESCRIPT
-  ) &
+  ) >/dev/null 2>&1 &
+  disown 2>/dev/null || true
+}
+
+# Auto-close (Andrew, Dec 21 2026): summary shows, then this tab closes
+# itself after a short countdown — no Press Enter. Any key keeps the
+# tab open as a normal shell. Only this tab (matched by tty) closes.
+auto_close_countdown() {
+  echo ""
+  printf "Closing this tab in 5s — press any key to keep it open… "
+  if read -t 5 -n 1 -s _key; then
+    echo ""
+    echo "Keeping this tab open. (Close it yourself when done.)"
+    trap - INT
+    exec "${SHELL:-/bin/zsh}" -i
+  fi
+  echo ""
+  close_this_tab
 }
 
 # ------------------------------------------------------------ args
 RUN_ID=""
 REATTACH=0
 PASS_ARGS=()
-CHECK=0; YES=0; WINUPDATE=0
+CHECK=0; YES=0; WINUPDATE=0; FORCE_DETACHED=0; FORCE_FG=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -Reattach) RUN_ID="$2"; REATTACH=1; shift 2 ;;
@@ -60,22 +83,24 @@ while [ $# -gt 0 ]; do
     -Yes) YES=1; PASS_ARGS+=(-Yes); shift ;;
     -WindowsUpdate) WINUPDATE=1; PASS_ARGS+=(-WindowsUpdate); shift ;;
     -IncludePinned|-NoWinget|-NoWsl|-NoExtras) PASS_ARGS+=("$1"); shift ;;
+    -Detached) FORCE_DETACHED=1; shift ;;
+    -Foreground) FORCE_FG=1; shift ;;
     *) echo "Unknown argument: $1"; echo "Usage: Windows Updater.command [-Check] [-Yes] [-WindowsUpdate] [-IncludePinned] [-NoWinget] [-NoWsl] [-NoExtras] [-Reattach <run-id>]"
-       read -r -p "Press Enter to close... "; close_this_tab; exit 2 ;;
+       auto_close_countdown; exit 2 ;;
   esac
 done
 if [ -z "$RUN_ID" ]; then
   RUN_ID="run-$(date +%Y%m%d-%H%M%S)-$$"
 fi
 case "$RUN_ID" in
-  *[!A-Za-z0-9-]*|'') echo "Bad run id: $RUN_ID"; read -r -p "Press Enter to close... "; close_this_tab; exit 2 ;;
+  *[!A-Za-z0-9-]*|'') echo "Bad run id: $RUN_ID"; auto_close_countdown; exit 2 ;;
 esac
 
 trap 'echo ""; echo "👀 Stopped watching — the run continues detached on FREEHPGAMER."; echo "   Reattach: Windows Updater.command -Reattach '"$RUN_ID"'"; close_this_tab; exit 130' INT
 
 echo "🪟 Windows Updater — connecting to FREEHPGAMER over Tailscale..."
 echo "   (If the PC is asleep/offline this will time out in ~10s.)"
-echo "   Run id: $RUN_ID (detached on the PC; connection drops just reconnect)"
+echo "   Run id: $RUN_ID"
 
 # Windows Update is ask-first and never forced. The detached worker
 # can't prompt, so ask here, before launch, unless -Check/-Yes or
@@ -131,6 +156,29 @@ remote() {
       -o BatchMode=yes "$WIN_HOST" "$REMOTE_PS $*"
 }
 
+# ------------------------------------------------- foreground default
+# Detached only when Tailscale itself will upgrade (SSH would die) or
+# -Detached/-Reattach. Otherwise this window IS the run.
+if [ "$REATTACH" -eq 0 ] && [ "$FORCE_DETACHED" -eq 0 ]; then
+  USE_DETACHED=0
+  if [ "$FORCE_FG" -eq 0 ] && [ "$CHECK" -eq 0 ]; then
+    TS_PENDING="$(ssh -o ConnectTimeout=10 -o BatchMode=yes "$WIN_HOST" "powershell -NoProfile -Command \"winget upgrade --id Tailscale.Tailscale --accept-source-agreements 2>\$null | Select-String Tailscale\"" 2>/dev/null)"
+    case "$TS_PENDING" in *Tailscale*) USE_DETACHED=1 ;; esac
+  fi
+  if [ "$USE_DETACHED" -eq 0 ]; then
+    echo "🖥️  Foreground run over SSH (no Tailscale upgrade pending). Ctrl+C stops it."
+    trap 'echo ""; echo "🛑 Stopped."; close_this_tab; exit 130' INT
+    ssh $( [ -t 0 ] && echo -tt ) -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$WIN_HOST" "powershell -NoProfile -ExecutionPolicy Bypass -File C:\\AI\\windows-upgrade-all\\upgrade-all.ps1 ${PASS_ARGS[*]}" 2>&1 | filter_output
+    RC=${PIPESTATUS[0]}
+    echo ""
+    if [ "$RC" -eq 0 ]; then echo "🎉 Windows Updater finished."; else echo "⚠️  Windows Updater finished with exit $RC — see [FAIL] lines above."; fi
+    auto_close_countdown
+    exit "$RC"
+  else
+    echo "📡 Tailscale upgrade pending — using detached mode so tailscaled restarting can't kill the run."
+  fi
+fi
+
 # ------------------------------------------------------------ launch
 # Idempotent on the Windows side: retrying a launch whose ack was
 # lost returns the existing run instead of starting a second one.
@@ -151,6 +199,19 @@ launch_run() {
         echo "✅ Ack from FREEHPGAMER: run is detached and going."
         echo ""
         return 0 ;;
+      *"@@ACK state=stale"*)
+        local stale_id; stale_id="$(printf '%s' "$ack" | sed -n 's/.*runId=\([A-Za-z0-9-]*\).*/\1/p')"
+        echo "⚠️  A previous detached run ($stale_id) is stale — alive but no output for 15+ min (hung installer?)."
+        read -r -p "Kill that stale run and start fresh? [y/N] " RECOVER_ANSWER
+        case "$RECOVER_ANSWER" in
+          [yY]*)
+            remote -Mode Recover -RunId "$stale_id" >/dev/null 2>&1
+            echo "🧹 Stale run recovered/killed. Launching fresh..."
+            RUN_ID="run-$(date +%Y%m%d-%H%M%S)-$$"
+            ;;
+          *) echo "Leaving the stale run alone; not starting a competing updater."; return 1 ;;
+        esac
+        ;;
       *"@@ACK state=launch-failed"*|*"@@ACK state=launch-timeout"*)
         echo "⚠️  FREEHPGAMER could not start the detached run: $ack"
         return 1 ;;
@@ -164,8 +225,7 @@ launch_run() {
 
 if [ "$REATTACH" -eq 0 ]; then
   if ! launch_run; then
-    read -r -p "Press Enter to close... "
-    close_this_tab
+    auto_close_countdown
     exit 255
   fi
 else
@@ -248,6 +308,5 @@ while :; do
   fi
 done
 
-read -r -p "Press Enter to close... "
-close_this_tab
+auto_close_countdown
 exit "${RC:-0}"

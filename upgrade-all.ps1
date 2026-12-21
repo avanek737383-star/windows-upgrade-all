@@ -1,6 +1,6 @@
-<#
+﻿<#
 .SYNOPSIS
-  Windows Upgrade All v1.2.0 - the Windows counterpart of Mac Upgrade All.
+  Windows Upgrade All v1.2.2 - the Windows counterpart of Mac Upgrade All.
   One command that updates everything it can find, and honestly lists
   what it cannot force.
 
@@ -36,7 +36,7 @@
   session. Those show up as a winget [FAIL] with the exit code - rerun
   from the desktop for those, everything else still updated.
 
-  Since v1.2.0 the Mac launcher does not run this script over SSH
+  Since v1.2.1 the Mac launcher does not run this script over SSH
   directly: run-detached.ps1 supervises it as a WMI-owned detached
   process with an ack/status/output-log per run, and the Mac streams
   the log by offset with soft-retry reconnects. That way winget
@@ -70,10 +70,11 @@ param(
     [switch]$NoWinget,
     [switch]$NoWsl,
     [switch]$NoExtras,
+    [switch]$WuWorker,
     [switch]$Help
 )
 
-$Version = '1.2.0'
+$Version = '1.2.2'
 $ErrorActionPreference = 'Continue'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 $env:WSL_UTF8 = '1'
@@ -81,6 +82,114 @@ $env:WSL_UTF8 = '1'
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     exit 0
+}
+
+
+# ------------------------------------------------- Windows Update worker
+# SSH sessions land in session 0, where the Windows Update COM API
+# refuses Search() with Access Denied (0x80070005) even for admins
+# (seen live Dec 19, 2026). The fix: a scheduled task registered
+# Interactive/Highest for this user runs this same script with
+# -WuWorker inside the logged-on console session, where Search()
+# works (probe verified Dec 19, 2026: session 2 found the pending
+# Defender update SSH could not). Request/result/log are files in
+# %LOCALAPPDATA%\windows-upgrade-all\ so the SSH-side run can stream
+# progress and report the real result. Never reboots.
+if ($WuWorker) {
+    $wuState = Join-Path $env:LOCALAPPDATA 'windows-upgrade-all'
+    New-Item -ItemType Directory -Force -Path $wuState | Out-Null
+    $req = Get-Content (Join-Path $wuState 'wu-request.json') -Raw | ConvertFrom-Json
+    $wuLog = Join-Path $wuState ("wu-worker-{0}.log" -f $req.id)
+    $wuResultFile = Join-Path $wuState ("wu-result-{0}.json" -f $req.id)
+    function Write-WuLog { param([string]$Text)
+        ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $Text) | Add-Content -Path $wuLog -Encoding UTF8 }
+    $result = [ordered]@{ ok=$false; count=0; titles=@(); installed=$false
+        resultCode=$null; rebootRequired=$false; error=$null
+        session=(Get-Process -Id $PID).SessionId }
+    try {
+        Write-WuLog "worker start (session $($result.session), install=$($req.install))"
+        $session = New-Object -ComObject Microsoft.Update.Session
+        $search = $session.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')
+        $pending = $search.Updates
+        $result.count = $pending.Count
+        for ($i = 0; $i -lt $pending.Count; $i++) {
+            $result.titles += $pending.Item($i).Title
+            Write-WuLog ("pending: {0}" -f $pending.Item($i).Title)
+        }
+        if ($req.install -and $pending.Count -gt 0) {
+            $toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+            for ($i = 0; $i -lt $pending.Count; $i++) {
+                $u = $pending.Item($i)
+                if (-not $u.EulaAccepted) { $u.AcceptEula() }
+                $toInstall.Add($u) | Out-Null
+            }
+            Write-WuLog 'Downloading...'
+            $downloader = $session.CreateUpdateDownloader()
+            $downloader.Updates = $toInstall
+            $downloader.Download() | Out-Null
+            Write-WuLog 'Installing...'
+            $installer = $session.CreateUpdateInstaller()
+            $installer.Updates = $toInstall
+            $installResult = $installer.Install()
+            $result.installed = $true
+            $result.resultCode = $installResult.ResultCode
+            $result.rebootRequired = [bool]$installResult.RebootRequired
+            Write-WuLog ("install result code {0}, rebootRequired={1}" -f $result.resultCode, $result.rebootRequired)
+        }
+        $result.ok = $true
+    } catch {
+        $result.error = $_.Exception.Message
+        Write-WuLog ("ERROR: {0}" -f $result.error)
+    }
+    $result | ConvertTo-Json -Depth 4 | Set-Content -Path $wuResultFile -Encoding UTF8
+    Write-WuLog 'worker done'
+    if ($result.ok) { exit 0 } else { exit 1 }
+}
+
+function Invoke-WindowsUpdateViaTask {
+    # Delegate search/install to the Interactive scheduled-task worker
+    # (see -WuWorker above). Streams worker log lines as they appear,
+    # heartbeats while waiting, and times out loudly instead of hanging.
+    param([bool]$Install)
+    $taskName = 'WindowsUpgradeAll-WindowsUpdate'
+    $wuState = Join-Path $env:LOCALAPPDATA 'windows-upgrade-all'
+    New-Item -ItemType Directory -Force -Path $wuState | Out-Null
+    $id = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $resultFile = Join-Path $wuState ("wu-result-{0}.json" -f $id)
+    $workerLog = Join-Path $wuState ("wu-worker-{0}.log" -f $id)
+    @{ id = $id; install = $Install } | ConvertTo-Json |
+        Set-Content -Path (Join-Path $wuState 'wu-request.json') -Encoding UTF8
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (
+        '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -WuWorker' -f $PSCommandPath)
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal `
+        -Settings $settings -Force | Out-Null
+    Write-Host "  SSH session 0 cannot use the Windows Update API - delegating to scheduled task '$taskName' in your logged-on session..."
+    Start-ScheduledTask -TaskName $taskName
+    $deadline = (Get-Date).AddMinutes(45)
+    $shown = 0; $lastBeat = Get-Date; $started = Get-Date
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path $workerLog) {
+            $lines = @(Get-Content $workerLog -ErrorAction SilentlyContinue)
+            while ($shown -lt $lines.Count) { Write-Host "  [wu] $($lines[$shown])"; $shown++ }
+        }
+        if (Test-Path $resultFile) {
+            Start-Sleep -Milliseconds 500
+            return (Get-Content $resultFile -Raw | ConvertFrom-Json)
+        }
+        $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+        if ($task -and $task.State -eq 'Ready' -and ((Get-Date) - $started).TotalSeconds -gt 20) {
+            throw "scheduled task '$taskName' finished without a result file (is $env:USERNAME logged on at the console?)"
+        }
+        if (((Get-Date) - $lastBeat).TotalSeconds -ge 30) {
+            Write-Host '  ... Windows Update worker still running (search/download can take minutes)'
+            $lastBeat = Get-Date
+        }
+        Start-Sleep -Seconds 2
+    }
+    throw "Windows Update worker timed out after 45 minutes (task '$taskName' may still be running; log: $workerLog)"
 }
 
 $script:Results = @()
@@ -482,7 +591,36 @@ try {
         }
     }
 } catch {
-    Add-Result 'Windows Update' 'FAIL' ("update search failed: {0}" -f $_.Exception.Message)
+    # Session-0 (SSH) Access Denied is expected - delegate to the
+    # Interactive scheduled-task worker instead of failing the step.
+    if ($_.Exception.Message -match 'Access is denied|0x80070005') {
+        try {
+            $installWU = $false
+            if ($WindowsUpdate -and -not $Check) { $installWU = $true }
+            elseif (-not $Check -and -not $Yes) {
+                $answer = Read-Host 'Install pending Windows updates now? May require a reboot afterwards [y/N]'
+                $installWU = ($answer -match '^[yY]')
+            }
+            $wu = Invoke-WindowsUpdateViaTask -Install $installWU
+            foreach ($t in @($wu.titles)) { Write-Host "  - $t" }
+            if (-not $wu.ok) {
+                Add-Result 'Windows Update' 'FAIL' ("worker (session {0}) failed: {1}" -f $wu.session, $wu.error)
+            } elseif ($wu.count -eq 0) {
+                Add-Result 'Windows Update' 'OK' 'no pending updates (via scheduled-task worker)'
+            } elseif ($Check) {
+                Add-Result 'Windows Update' 'OK' ("{0} pending update(s) listed above (not installed in check mode; via scheduled-task worker)" -f $wu.count)
+            } elseif ($wu.installed) {
+                $rebootNote = if ($wu.rebootRequired) { ' - REBOOT REQUIRED to finish' } else { '' }
+                Add-Result 'Windows Update' $(if ($wu.resultCode -eq 2) {'OK'} else {'FAIL'}) ("install result code {0}{1} (via scheduled-task worker, session {2})" -f $wu.resultCode, $rebootNote, $wu.session)
+            } else {
+                Add-Result 'Windows Update' 'SKIP' ("{0} pending, not installed (add -WindowsUpdate to install; via scheduled-task worker)" -f $wu.count)
+            }
+        } catch {
+            Add-Result 'Windows Update' 'FAIL' ("scheduled-task worker failed: {0}" -f $_.Exception.Message)
+        }
+    } else {
+        Add-Result 'Windows Update' 'FAIL' ("update search failed: {0}" -f $_.Exception.Message)
+    }
 }
 
 # ------------------------------------------------------------------ summary
@@ -509,3 +647,4 @@ if ($Check) {
 
 if (@($script:Results | Where-Object { $_.Status -eq 'FAIL' }).Count -gt 0) { exit 1 }
 exit 0
+

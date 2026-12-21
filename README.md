@@ -9,18 +9,23 @@ someone remembers to do it by hand.
 ## Run it
 
 From the Mac: double-click **Windows Updater** in MyApps. It asks
-whether to install pending Windows updates, then starts the run
-**detached on FREEHPGAMER** (`run-detached.ps1`, a WMI-owned
-supervisor) and streams its output log into the Terminal window by
-byte offset; Enter closes the tab when done. If the connection drops
-mid-run — winget upgrading Tailscale restarts tailscaled and kills
-SSH, which ended the Dec 18, 2026 run after 1 of 12 upgrades — the
-launcher soft-retries: reconnects and resumes streaming exactly
-where it left off, because the run itself never noticed. A worker
-that dies without a done-ack is relaunched once under the same run
-id. Ctrl+C only stops watching; reattach with
-`Windows Updater.command -Reattach <run-id>` (the id is printed at
-launch). Run state/logs: `%LOCALAPPDATA%\windows-upgrade-all\runs\`.
+whether to install pending Windows updates, then runs **foreground
+over SSH in that Terminal window** (Ctrl+C stops it) — unless a
+Tailscale upgrade is pending or `-Detached` is given, in which case
+it starts **detached on FREEHPGAMER** (`run-detached.ps1`, a
+WMI-owned supervisor) and streams its output log into the window by
+byte offset, because tailscaled restarting would kill SSH mid-run.
+If the connection drops in detached mode, the launcher soft-retries:
+reconnects and resumes streaming exactly where it left off, because
+the run itself never noticed. A worker that dies without a done-ack
+is relaunched once under the same run id; a run whose output goes
+silent for 15+ minutes (a hung installer, Dec 18–19, 2026) is
+reported stale and prompts to kill/recover instead of being adopted
+forever. Reattach with `Windows Updater.command -Reattach <run-id>`
+(the id is printed at launch). Run state/logs:
+`%LOCALAPPDATA%\windows-upgrade-all\runs\`. When the summary shows,
+the tab auto-closes after a 5-second countdown — press any key to
+keep it open (Dec 21, 2026).
 
 On the PC itself:
 
@@ -67,7 +72,14 @@ software just rolls with it:
 5. **Windows Update** — pending updates always listed; installing
    needs `-WindowsUpdate` or a yes at the prompt. `-Yes` alone never
    installs them, and the script never reboots — a pending reboot is
-   reported at the end.
+   reported at the end. Over SSH (session 0) Windows Update can
+   search but download/install is Access Denied, so on that error the
+   updater delegates to a self-registering scheduled task
+   (`WindowsUpgradeAll-WindowsUpdate`) running a hidden worker in
+   the logged-on console session, with streamed logs, heartbeats,
+   and a loud 45-minute timeout (v1.2.2, proven Dec 19, 2026 with a
+   Defender intelligence update; needs Andrew logged on at the
+   console or it fails loudly).
 
 A failing step never aborts the rest. Per-step `[ OK ]` / `[FAIL]` /
 `[SKIP]`, summary table, transcript log in
@@ -93,10 +105,11 @@ A failing step never aborts the rest. Per-step `[ OK ]` / `[FAIL]` /
   live one is in `~/Applications/MyApps Folders/MyApps/` with a
   Windows-logo icon — edit it in place, never replace it, or the icon
   strips)
-- `VERSION` — version tracker (1.2.0; 1.2.0 detached soft-retry
-  supervisor + ack/reconnect launcher, 1.1.3 translates
-  detection/update, 1.1.1 fixed its detection quoting, 1.1.2 fixed
-  launcher blank-spacing from stacked clear-screens, 1.1.3 translates
+- `VERSION` — version tracker (1.2.2; 1.2.2 Windows Update
+  console-session delegation on Access Denied, 1.2.1 foreground-by-
+  default launcher + stale-run detection/recovery, 1.2.0 detached
+  soft-retry supervisor + ack/reconnect launcher, 1.1.3 translates
   conhost absolute cursor moves to newlines in the launcher — they
   interleaved the header into the output — and repairs uv tool
-  junction homes)
+  junction homes, 1.1.2 fixed launcher blank-spacing from stacked
+  clear-screens, 1.1.1 fixed WSL Homebrew detection quoting)
